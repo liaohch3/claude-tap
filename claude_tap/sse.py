@@ -7,6 +7,17 @@ import json
 
 from claude_tap.usage import normalize_usage
 
+_ANTHROPIC_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "message_start",
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+    }
+)
+
 
 class SSEReassembler:
     """Parse raw SSE bytes and reconstruct the full API response object
@@ -30,7 +41,6 @@ class SSEReassembler:
         line = line.rstrip("\r")
         if line.startswith("event:"):
             self._current_event = line[len("event:") :].strip()
-            self._current_data_lines = []
         elif line.startswith("data:"):
             self._current_data_lines.append(line[len("data:") :].strip())
         elif line == "":
@@ -74,27 +84,36 @@ class SSEReassembler:
             return
         try:
             gemini_chunk = self._gemini_chunk_payload(data) if event_type == "message" else None
+            effective_event = event_type
+            if (
+                event_type == "message"
+                and gemini_chunk is None
+                and "choices" not in data
+                and isinstance(data.get("type"), str)
+                and data["type"] in _ANTHROPIC_EVENT_TYPES
+            ):
+                effective_event = data["type"]
 
-            if event_type == "message_start":
+            if effective_event == "message_start":
                 self._snapshot = copy.deepcopy(data.get("message", {}))
-            elif event_type == "response.created":
+            elif effective_event == "response.created":
                 response = data.get("response")
                 if isinstance(response, dict):
                     self._snapshot = copy.deepcopy(response)
-            elif event_type in ("response.output_item.added", "response.output_item.done"):
+            elif effective_event in ("response.output_item.added", "response.output_item.done"):
                 # The Codex/ChatGPT backend streams each output item here and
                 # sends response.completed with an EMPTY output array, so the
                 # items have to be accumulated rather than read off the
                 # terminal event. Must run before the `_snapshot is None`
                 # guard since output_item.added can be the first event.
                 self._accumulate_responses_output_item(data)
-            elif event_type == "response.output_text.delta":
+            elif effective_event == "response.output_text.delta":
                 self._accumulate_responses_output_text(data)
-            elif event_type == "response.function_call_arguments.delta":
+            elif effective_event == "response.function_call_arguments.delta":
                 self._accumulate_responses_function_arguments(data)
-            elif event_type == "response.custom_tool_call_input.delta":
+            elif effective_event == "response.custom_tool_call_input.delta":
                 self._accumulate_responses_custom_tool_input(data)
-            elif event_type in (
+            elif effective_event in (
                 "response.completed",
                 "response.done",
                 "response.incomplete",
@@ -104,7 +123,7 @@ class SSEReassembler:
                 # {"response": {...}} shape as completed, with the final status,
                 # usage and error / incomplete_details — merge them the same way.
                 self._merge_responses_terminal(data)
-            elif event_type == "response.error":
+            elif effective_event == "response.error":
                 self._record_responses_error(data)
             elif gemini_chunk is not None:
                 # Gemini streamGenerateContent uses bare `data: {...}` frames
@@ -113,14 +132,14 @@ class SSEReassembler:
                 # assistant text and usage even when raw stream events are not
                 # stored.
                 self._accumulate_gemini_chunk(gemini_chunk)
-            elif event_type == "message" and "choices" in data:
+            elif effective_event == "message" and "choices" in data:
                 # OpenAI Chat Completions chunk — must run before the
                 # `_snapshot is None` guard below, since the accumulator
                 # initializes its own snapshot on the first chunk.
                 self._accumulate_chat_completion_chunk(data)
             elif self._snapshot is None:
                 return
-            elif event_type == "content_block_start":
+            elif effective_event == "content_block_start":
                 block = copy.deepcopy(data.get("content_block", {}))
                 if "content" not in self._snapshot:
                     self._snapshot["content"] = []
@@ -129,30 +148,32 @@ class SSEReassembler:
                 while len(self._snapshot["content"]) <= idx:
                     self._snapshot["content"].append({})
                 self._snapshot["content"][idx] = block
-            elif event_type == "content_block_delta":
+            elif effective_event == "content_block_delta":
                 idx = data.get("index", 0)
                 delta = data.get("delta", {})
                 block = self._content_block_for_delta(idx, delta)
                 if block is not None:
                     if delta.get("type") == "text_delta":
-                        block["text"] = block.get("text", "") + delta.get("text", "")
+                        text_part = delta.get("text")
+                        if isinstance(text_part, str):
+                            block["text"] = block.get("text", "") + text_part
                     elif delta.get("type") == "thinking_delta":
-                        block["thinking"] = block.get("thinking", "") + delta.get("thinking", "")
+                        thinking_part = delta.get("thinking")
+                        if isinstance(thinking_part, str):
+                            block["thinking"] = block.get("thinking", "") + thinking_part
                         if delta.get("signature"):
                             block["signature"] = delta["signature"]
                     elif delta.get("type") == "input_json_delta":
-                        block["_partial_json"] = block.get("_partial_json", "") + delta.get("partial_json", "")
-            elif event_type == "content_block_stop":
+                        partial = delta.get("partial_json")
+                        if isinstance(partial, str):
+                            block["_partial_json"] = block.get("_partial_json", "") + partial
+            elif effective_event == "content_block_stop":
                 idx = data.get("index", 0)
-                if idx < len(self._snapshot.get("content", [])):
+                if isinstance(idx, int) and 0 <= idx < len(self._snapshot.get("content", [])):
                     block = self._snapshot["content"][idx]
-                    if "_partial_json" in block:
-                        try:
-                            block["input"] = json.loads(block["_partial_json"])
-                        except (json.JSONDecodeError, ValueError):
-                            pass
-                        del block["_partial_json"]
-            elif event_type == "message_delta":
+                    if isinstance(block, dict):
+                        self._finalize_partial_json(block)
+            elif effective_event == "message_delta":
                 delta = data.get("delta", {})
                 for k, v in delta.items():
                     self._snapshot[k] = v
@@ -596,7 +617,31 @@ class SSEReassembler:
         prompt/completion and input/output token names for downstream code."""
         self._snapshot["usage"] = normalize_usage(usage)
 
+    @staticmethod
+    def _finalize_partial_json(block: dict) -> None:
+        if "_partial_json" not in block:
+            return
+        raw_partial = block.pop("_partial_json")
+        if isinstance(raw_partial, str) and raw_partial.strip():
+            try:
+                block["input"] = json.loads(raw_partial)
+            except (json.JSONDecodeError, ValueError):
+                pass
+
+    def _flush(self) -> None:
+        if self._buf:
+            tail, self._buf = self._buf, b""
+            self._feed_line(tail.decode("utf-8", errors="replace"))
+        if self._current_event is not None or self._current_data_lines:
+            self._feed_line("")
+
     def reconstruct(self) -> dict | None:
+        self._flush()
         if self._snapshot is None:
             return None
+        content = self._snapshot.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict):
+                    self._finalize_partial_json(block)
         return self._snapshot
