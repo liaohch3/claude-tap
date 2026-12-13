@@ -791,3 +791,34 @@ def test_a_100k_tier_model_steps_up_at_100k_not_200k(tmp_path: Path, monkeypatch
     cost = entry_cost("tier-100k", {"input_tokens": 150_000, "output_tokens": 1_000})
     assert cost is not None and cost.long_context is True
     assert cost.cost == pytest.approx(150_000 * 5e-07 + 1_000 * 2.5e-06)
+
+
+def test_haiku_5_5_bills_the_100k_tier_from_the_shipped_snapshot() -> None:
+    # Anthropic prices Haiku 5.5 at 0.1/0.5 per million tokens, stepping to
+    # 0.5/2.5 once the prompt passes 100K -- not 200K like earlier models.
+    small = resolve_rates("claude-haiku-5-5", prompt_tokens=100_000)
+    large = resolve_rates("claude-haiku-5-5", prompt_tokens=100_001)
+    assert small is not None and large is not None
+
+    assert (small.input, small.output, small.long_context) == (pytest.approx(1e-07), pytest.approx(5e-07), False)
+    assert (large.input, large.output, large.long_context) == (pytest.approx(5e-07), pytest.approx(2.5e-06), True)
+    assert (large.cache_read, large.cache_write_5m, large.cache_write_1h) == (
+        pytest.approx(5e-08),
+        pytest.approx(6.25e-07),
+        pytest.approx(1e-06),
+    )
+
+    usage = {"input_tokens": 150_000, "output_tokens": 1_000}
+    cost = entry_cost("claude-haiku-5-5", usage)
+    assert cost is not None and cost.long_context is True
+    assert cost.cost == pytest.approx(150_000 * 5e-07 + 1_000 * 2.5e-06)
+
+
+def test_sonnet_5_5_is_priced_from_the_shipped_snapshot() -> None:
+    rates = resolve_rates("claude-sonnet-5-5", prompt_tokens=250_000)
+    assert rates is not None
+
+    assert (rates.input, rates.output) == (pytest.approx(2e-06), pytest.approx(1e-05))
+    assert rates.long_context is False
+    assert resolve_rates("jp.anthropic.claude-sonnet-5-5") is not None
+    assert resolve_rates("jp.anthropic.claude-haiku-5-5") is not None
