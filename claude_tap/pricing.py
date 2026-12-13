@@ -6,8 +6,9 @@ receives numbers it only has to format; nothing downstream re-derives a rate.
 Three details the previous JavaScript implementation got wrong and this module
 handles explicitly:
 
-* **Long-context tiers.** Anthropic and Google bill input above 200K tokens at a
-  higher rate. LiteLLM carries those as ``*_above_200k_tokens`` fields, and they
+* **Long-context tiers.** Anthropic and Google bill input above a threshold at a
+  higher rate: 200K tokens for most models, 100K for Haiku 5.5. LiteLLM carries
+  those as ``*_above_200k_tokens`` / ``*_above_100k_tokens`` fields, and they
   are per-model: ``claude-sonnet-4-20250514`` has them, ``claude-opus-4-1`` (a
   200K-max model) does not.
 * **Cache write TTL.** A 1-hour cache write costs more than the default 5-minute
@@ -31,8 +32,18 @@ from claude_tap.bedrock import bedrock_model_from_path
 
 PRICES_PATH = Path(__file__).parent / "model_prices.json"
 
-# The tier boundary LiteLLM encodes in its *_above_200k_tokens field names.
+# The default tier boundary LiteLLM encodes in its *_above_200k_tokens field names.
 LONG_CONTEXT_THRESHOLD = 200_000
+
+# Tier boundaries a price entry can carry, in the units of its field names.
+_TIER_THRESHOLDS = (100_000, 200_000)
+
+_TIERED_FIELDS = (
+    "input_cost_per_token",
+    "output_cost_per_token",
+    "cache_read_input_token_cost",
+    "cache_creation_input_token_cost",
+)
 
 # No context window is remotely this large. A count past it is a malformed
 # capture rather than a bill, and bounding it here keeps an arbitrary-precision
@@ -364,14 +375,14 @@ def _lookup(model: str, provider: str = "") -> tuple[str, dict[str, Any]] | None
     return best
 
 
-def _rate(entry: dict[str, Any], field: str, tiered: str | None, long_context: bool) -> float | None:
+def _rate(entry: dict[str, Any], field: str, tier_suffix: str | None, long_context: bool) -> float | None:
     """Return the rate for ``field``, or None when the table carries no figure.
 
     A missing field is reported as None rather than 0.0 so callers can refuse to
     price a bucket instead of silently billing it free.
     """
-    if long_context and tiered:
-        value = entry.get(tiered)
+    if long_context and tier_suffix:
+        value = entry.get(field + tier_suffix)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return float(value)
     value = entry.get(field)
@@ -380,17 +391,34 @@ def _rate(entry: dict[str, Any], field: str, tiered: str | None, long_context: b
     return float(value)
 
 
-def _long_context_write_1h(entry: dict[str, Any], write_5m: float | None, base_1h: float) -> float:
-    """Return the 1-hour cache-write rate above 200K tokens.
+def _tier_threshold(entry: dict[str, Any]) -> int | None:
+    """Return the token count above which ``entry`` bills at a higher tier.
 
-    LiteLLM carries no combined ``*_above_1hr_above_200k_tokens`` field, so the
-    two adjustments have to be composed: the long-context tier scales the write
-    rate, and the 1-hour TTL multiplies it again. Taking the tiered 5-minute rate
-    alone would drop the TTL premium entirely — Sonnet 4 bills 3.75e-6/6e-6 at
-    base and 7.5e-6 for a 5-minute write above 200K, so a 1-hour write there is
-    1.2e-5, not 7.5e-6.
+    Haiku 5.5 tiers at 100K where earlier Claude and Gemini models tier at 200K,
+    and the boundary is only recorded in the field names, so it is read from the
+    entry rather than assumed. None means the model has no long-context tier.
     """
-    tiered_5m = entry.get("cache_creation_input_token_cost_above_200k_tokens")
+    for threshold in _TIER_THRESHOLDS:
+        suffix = f"_above_{threshold // 1000}k_tokens"
+        if any(field + suffix in entry for field in _TIERED_FIELDS):
+            return threshold
+    return None
+
+
+def _long_context_write_1h(entry: dict[str, Any], write_5m: float | None, base_1h: float, suffix: str) -> float:
+    """Return the 1-hour cache-write rate above the long-context threshold.
+
+    Some entries carry a combined ``*_above_1hr_<suffix>`` field, which is used
+    as-is. Others (Sonnet 4) do not, so the two adjustments have to be composed:
+    the long-context tier scales the write rate, and the 1-hour TTL multiplies it
+    again. Taking the tiered 5-minute rate alone would drop the TTL premium
+    entirely — Sonnet 4 bills 3.75e-6/6e-6 at base and 7.5e-6 for a 5-minute
+    write above 200K, so a 1-hour write there is 1.2e-5, not 7.5e-6.
+    """
+    combined = entry.get(f"cache_creation_input_token_cost_above_1hr{suffix}")
+    if isinstance(combined, (int, float)) and not isinstance(combined, bool):
+        return float(combined)
+    tiered_5m = entry.get(f"cache_creation_input_token_cost{suffix}")
     base_5m = entry.get("cache_creation_input_token_cost")
     if (
         isinstance(tiered_5m, (int, float))
@@ -427,37 +455,21 @@ def resolve_rates(
     if found is None:
         return None
     key, entry = found
-    long_context = prompt_tokens > LONG_CONTEXT_THRESHOLD and any(
-        field in entry
-        for field in (
-            "input_cost_per_token_above_200k_tokens",
-            "output_cost_per_token_above_200k_tokens",
-            "cache_read_input_token_cost_above_200k_tokens",
-            "cache_creation_input_token_cost_above_200k_tokens",
-        )
-    )
-    write_5m = _rate(
-        entry,
-        "cache_creation_input_token_cost",
-        "cache_creation_input_token_cost_above_200k_tokens",
-        long_context,
-    )
+    threshold = _tier_threshold(entry)
+    long_context = threshold is not None and prompt_tokens > threshold
+    suffix = f"_above_{threshold // 1000}k_tokens" if threshold else ""
+    write_5m = _rate(entry, "cache_creation_input_token_cost", suffix, long_context)
     # Models without an *_above_1hr field bill both TTLs at the same rate.
     write_1h = _rate(entry, "cache_creation_input_token_cost_above_1hr", None, long_context)
     if write_1h is None:
         write_1h = write_5m
     elif long_context:
-        write_1h = _long_context_write_1h(entry, write_5m, write_1h)
+        write_1h = _long_context_write_1h(entry, write_5m, write_1h, suffix)
     return ModelRates(
         model=key,
-        input=_rate(entry, "input_cost_per_token", "input_cost_per_token_above_200k_tokens", long_context),
-        output=_rate(entry, "output_cost_per_token", "output_cost_per_token_above_200k_tokens", long_context),
-        cache_read=_rate(
-            entry,
-            "cache_read_input_token_cost",
-            "cache_read_input_token_cost_above_200k_tokens",
-            long_context,
-        ),
+        input=_rate(entry, "input_cost_per_token", suffix, long_context),
+        output=_rate(entry, "output_cost_per_token", suffix, long_context),
+        cache_read=_rate(entry, "cache_read_input_token_cost", suffix, long_context),
         cache_write=write_1h if cache_ttl_1h else write_5m,
         cache_write_5m=write_5m,
         cache_write_1h=write_1h,
