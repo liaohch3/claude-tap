@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Add Claude Sonnet 5.5 and Haiku 5.5 prices, and read each model's own long-context threshold so Haiku 5.5 steps up at 100K tokens instead of 200K (#483).
+
 ## [0.1.147] - 2026-11-24
 
 ### Fixed
