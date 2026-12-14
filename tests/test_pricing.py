@@ -744,3 +744,81 @@ def test_already_qualified_model_is_not_prefixed_again() -> None:
     assert rates is not None
     assert rates.model == "openrouter/deepseek/deepseek-chat"
     assert rates.input == pytest.approx(1.4e-07)
+
+
+def _use_table(tmp_path: Path, monkeypatch, models: dict) -> None:
+    path = tmp_path / "model_prices.json"
+    path.write_text(json.dumps({"__meta__": {}, "models": models}), encoding="utf-8")
+    monkeypatch.setattr(pricing, "PRICES_PATH", path)
+    pricing._price_table.cache_clear()
+
+
+def test_a_100k_tier_model_steps_up_at_100k_not_200k(tmp_path: Path, monkeypatch) -> None:
+    _use_table(
+        tmp_path,
+        monkeypatch,
+        {
+            "tier-100k": {
+                "input_cost_per_token": 1e-07,
+                "output_cost_per_token": 5e-07,
+                "cache_read_input_token_cost": 1e-08,
+                "cache_creation_input_token_cost": 1.25e-07,
+                "cache_creation_input_token_cost_above_1hr": 2e-07,
+                "input_cost_per_token_above_100k_tokens": 5e-07,
+                "output_cost_per_token_above_100k_tokens": 2.5e-06,
+                "cache_read_input_token_cost_above_100k_tokens": 5e-08,
+                "cache_creation_input_token_cost_above_100k_tokens": 6.25e-07,
+                "cache_creation_input_token_cost_above_1hr_above_100k_tokens": 1e-06,
+            }
+        },
+    )
+
+    at_boundary = resolve_rates("tier-100k", prompt_tokens=100_000)
+    just_over = resolve_rates("tier-100k", prompt_tokens=100_001)
+    assert at_boundary is not None and just_over is not None
+
+    assert at_boundary.long_context is False
+    assert at_boundary.input == pytest.approx(1e-07)
+    assert just_over.long_context is True
+    assert (just_over.input, just_over.output, just_over.cache_read) == (
+        pytest.approx(5e-07),
+        pytest.approx(2.5e-06),
+        pytest.approx(5e-08),
+    )
+    # The combined 1-hour field is used as-is instead of being recomposed.
+    assert (just_over.cache_write_5m, just_over.cache_write_1h) == (pytest.approx(6.25e-07), pytest.approx(1e-06))
+
+    cost = entry_cost("tier-100k", {"input_tokens": 150_000, "output_tokens": 1_000})
+    assert cost is not None and cost.long_context is True
+    assert cost.cost == pytest.approx(150_000 * 5e-07 + 1_000 * 2.5e-06)
+
+
+def test_haiku_5_5_bills_the_100k_tier_from_the_shipped_snapshot() -> None:
+    # Anthropic prices Haiku 5.5 at 0.1/0.5 per million tokens, stepping to
+    # 0.5/2.5 once the prompt passes 100K -- not 200K like earlier models.
+    small = resolve_rates("claude-haiku-5-5", prompt_tokens=100_000)
+    large = resolve_rates("claude-haiku-5-5", prompt_tokens=100_001)
+    assert small is not None and large is not None
+
+    assert (small.input, small.output, small.long_context) == (pytest.approx(1e-07), pytest.approx(5e-07), False)
+    assert (large.input, large.output, large.long_context) == (pytest.approx(5e-07), pytest.approx(2.5e-06), True)
+    assert (large.cache_read, large.cache_write_5m, large.cache_write_1h) == (
+        pytest.approx(5e-08),
+        pytest.approx(6.25e-07),
+        pytest.approx(1e-06),
+    )
+
+    usage = {"input_tokens": 150_000, "output_tokens": 1_000}
+    cost = entry_cost("claude-haiku-5-5", usage)
+    assert cost is not None and cost.long_context is True
+    assert cost.cost == pytest.approx(150_000 * 5e-07 + 1_000 * 2.5e-06)
+
+
+def test_sonnet_5_5_is_priced_from_the_shipped_snapshot() -> None:
+    rates = resolve_rates("claude-sonnet-5-5", prompt_tokens=250_000)
+    assert rates is not None
+
+    assert (rates.input, rates.output) == (pytest.approx(2e-06), pytest.approx(1e-05))
+    assert rates.long_context is False
+    assert resolve_rates("jp.anthropic.claude-sonnet-5-5") is not None
+    assert resolve_rates("jp.anthropic.claude-haiku-5-5") is not None

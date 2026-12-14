@@ -78,3 +78,22 @@ def test_a_commit_is_required_and_validated(tmp_path: Path, monkeypatch, capsys)
 
     with pytest.raises(SystemExit):
         refresh.main(["--from", str(source)])
+
+
+def test_pruning_keeps_the_100k_and_1hr_tier_fields() -> None:
+    entry = {
+        "mode": "chat",
+        "litellm_provider": "anthropic",
+        "input_cost_per_token": 1e-07,
+        "input_cost_per_token_above_100k_tokens": 5e-07,
+        "cache_creation_input_token_cost_above_1hr_above_100k_tokens": 1e-06,
+        "cache_creation_input_token_cost_above_1hr_above_200k_tokens": 2e-06,
+        "input_cost_per_token_above_100k_tokens_batches": 2.5e-07,
+    }
+
+    kept = refresh.prune({"tiered": entry})["tiered"]
+
+    assert kept["input_cost_per_token_above_100k_tokens"] == 5e-07
+    assert kept["cache_creation_input_token_cost_above_1hr_above_100k_tokens"] == 1e-06
+    assert kept["cache_creation_input_token_cost_above_1hr_above_200k_tokens"] == 2e-06
+    assert "input_cost_per_token_above_100k_tokens_batches" not in kept

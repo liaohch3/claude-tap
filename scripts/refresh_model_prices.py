@@ -72,6 +72,13 @@ KEPT_FIELDS = (
     "output_cost_per_token_above_200k_tokens",
     "cache_read_input_token_cost_above_200k_tokens",
     "cache_creation_input_token_cost_above_200k_tokens",
+    "cache_creation_input_token_cost_above_1hr_above_200k_tokens",
+    # Haiku 5.5 tiers at 100K rather than 200K.
+    "input_cost_per_token_above_100k_tokens",
+    "output_cost_per_token_above_100k_tokens",
+    "cache_read_input_token_cost_above_100k_tokens",
+    "cache_creation_input_token_cost_above_100k_tokens",
+    "cache_creation_input_token_cost_above_1hr_above_100k_tokens",
     "max_input_tokens",
     "litellm_provider",
     # Per-query charge for built-in web_search_call. Dropping it left those
