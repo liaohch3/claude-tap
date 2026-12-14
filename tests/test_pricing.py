@@ -744,3 +744,23 @@ def test_already_qualified_model_is_not_prefixed_again() -> None:
     assert rates is not None
     assert rates.model == "openrouter/deepseek/deepseek-chat"
     assert rates.input == pytest.approx(1.4e-07)
+
+
+def test_opus_5_5_is_priced_from_the_shipped_snapshot() -> None:
+    rates = resolve_rates("claude-opus-5-5", prompt_tokens=250_000)
+    assert rates is not None
+    assert rates.model == "claude-opus-5-5"
+    assert (rates.input, rates.output) == (pytest.approx(4e-06), pytest.approx(2e-05))
+    assert (rates.cache_read, rates.cache_write_5m, rates.cache_write_1h) == (
+        pytest.approx(2e-07),
+        pytest.approx(5e-06),
+        pytest.approx(8e-06),
+    )
+    assert rates.long_context is False
+
+    # Bedrock regional inference profiles bill 10% above the global rate.
+    regional = resolve_rates("jp.anthropic.claude-opus-5-5")
+    assert regional is not None
+    assert regional.model == "jp.anthropic.claude-opus-5-5"
+    assert (regional.input, regional.output) == (pytest.approx(4.4e-06), pytest.approx(2.2e-05))
+    assert (regional.cache_read, regional.cache_write_5m) == (pytest.approx(2.2e-07), pytest.approx(5.5e-06))
