@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### 修复
+
+- 新增 Claude Opus 5.5 的价格，包括 Bedrock 区域、Vertex AI 与 Azure AI 变体。
+
 ## [0.1.147] - 2026-11-24
 
 ### 修复

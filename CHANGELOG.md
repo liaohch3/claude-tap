@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Add Claude Opus 5.5 prices, including the Bedrock regional, Vertex AI and Azure AI variants.
+
 ## [0.1.147] - 2026-11-24
 
 ### Fixed
