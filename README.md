@@ -645,7 +645,7 @@ All flags are forwarded to the selected client, except these `--tap-*` ones:
 --tap-trust-ca           On macOS, explicitly trust the local CA in the user login keychain before launch (agy does this automatically)
 ```
 
-Each of these has a `TAP_*` environment variable (`--tap-port` is `TAP_PORT`, `--tap-no-live` is `TAP_NO_LIVE`). An explicit flag wins, then the environment variable, then the built-in default. Boolean values accept `1`/`0`, `true`/`false`, `yes`/`no`, and `on`/`off`.
+Nine of these flags also read a `TAP_*` environment variable: `TAP_PORT`, `TAP_LIVE_PORT`, `TAP_OUTPUT_DIR`, `TAP_MAX_TRACES`, `TAP_CLIENT`, `TAP_PROXY_MODE`, `TAP_NO_LIVE`, `TAP_NO_OPEN`, and `TAP_STORE_STREAM_EVENTS`. An explicit flag wins, then the environment variable, then the built-in default. Boolean values accept `1`/`0`, `true`/`false`, `yes`/`no`, and `on`/`off`.
 
 </details>
 

@@ -686,15 +686,15 @@ def _prompt_trace_path(prompt_path: Path) -> Path:
 
 
 _TAP_ENV_DEFAULTS: dict[str, tuple[str, object, str]] = {
-    "--tap-port": ("TAP_PORT", 0, "int"),
-    "--tap-live-port": ("TAP_LIVE_PORT", 0, "int"),
-    "--tap-output-dir": ("TAP_OUTPUT_DIR", "./.traces", "str"),
-    "--tap-max-traces": ("TAP_MAX_TRACES", 50, "int"),
-    "--tap-client": ("TAP_CLIENT", "claude", "str"),
-    "--tap-proxy-mode": ("TAP_PROXY_MODE", None, "str"),
-    "--tap-no-live": ("TAP_NO_LIVE", True, "bool-invert"),
-    "--tap-no-open": ("TAP_NO_OPEN", True, "bool-invert"),
-    "--tap-store-stream-events": ("TAP_STORE_STREAM_EVENTS", False, "bool"),
+    "port": ("TAP_PORT", 0, "int"),
+    "live_port": ("TAP_LIVE_PORT", 0, "int"),
+    "output_dir": ("TAP_OUTPUT_DIR", "./.traces", "str"),
+    "max_traces": ("TAP_MAX_TRACES", 50, "int"),
+    "client": ("TAP_CLIENT", "claude", "str"),
+    "proxy_mode": ("TAP_PROXY_MODE", None, "str"),
+    "live_viewer": ("TAP_NO_LIVE", True, "bool-invert"),
+    "open_viewer": ("TAP_NO_OPEN", True, "bool-invert"),
+    "store_stream_events": ("TAP_STORE_STREAM_EVENTS", False, "bool"),
 }
 
 
@@ -707,19 +707,25 @@ def _parse_tap_bool(value: str) -> bool:
     raise ValueError(normalized)
 
 
-def _tap_env_default(flag: str) -> object:
+def _tap_env_default(dest: str, choices: object = None) -> object:
     """Return the built-in default unless TAP_* is set. An explicit flag still wins."""
-    env_name, fallback, kind = _TAP_ENV_DEFAULTS[flag]
+    env_name, fallback, kind = _TAP_ENV_DEFAULTS[dest]
     raw = os.environ.get(env_name)
     if raw is None or raw.strip() == "":
         return fallback
+    value: object
     if kind == "int":
-        return int(raw)
-    if kind == "bool":
-        return _parse_tap_bool(raw)
-    if kind == "bool-invert":
-        return not _parse_tap_bool(raw)
-    return raw
+        value = int(raw)
+    elif kind == "bool":
+        value = _parse_tap_bool(raw)
+    elif kind == "bool-invert":
+        value = not _parse_tap_bool(raw)
+    else:
+        value = raw
+    if choices is not None and value not in choices:
+        valid = ", ".join(repr(choice) for choice in choices)
+        raise ValueError(f"invalid {env_name}={raw!r} (expected one of {valid})")
+    return value
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -867,7 +873,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     proxy_group.add_argument(
         "--tap-port",
         type=int,
-        default=_tap_env_default("--tap-port"),
+        default=None,
         dest="port",
         help="Proxy port (default: auto, or TAP_PORT)",
     )
@@ -880,7 +886,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     proxy_group.add_argument(
         "--tap-client",
         choices=sorted(CLIENT_CONFIGS.keys()),
-        default=_tap_env_default("--tap-client"),
+        default=None,
         dest="client",
         help="Client to launch (default: claude, or TAP_CLIENT)",
     )
@@ -893,7 +899,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     proxy_group.add_argument(
         "--tap-proxy-mode",
         choices=["reverse", "forward"],
-        default=_tap_env_default("--tap-proxy-mode"),
+        default=None,
         dest="proxy_mode",
         help=(
             "'reverse' sets provider base URL, 'forward' sets HTTPS_PROXY with CONNECT/TLS termination. "
@@ -938,14 +944,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--tap-no-open",
         action="store_false",
         dest="open_viewer",
-        default=_tap_env_default("--tap-no-open"),
+        default=None,
         help="Don't auto-open live or generated HTML viewers in a browser (or TAP_NO_OPEN=1)",
     )
     viewer_group.add_argument(
         "--tap-live",
         action="store_true",
         dest="live_viewer",
-        default=_tap_env_default("--tap-no-live"),
+        default=None,
         help="Use the shared local dashboard while the client runs (default: on, or TAP_NO_LIVE=0)",
     )
     viewer_group.add_argument(
@@ -957,7 +963,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     viewer_group.add_argument(
         "--tap-live-port",
         type=int,
-        default=_tap_env_default("--tap-live-port"),
+        default=None,
         dest="live_port",
         help=f"Port for the shared dashboard (default: {DEFAULT_DASHBOARD_PORT}, or TAP_LIVE_PORT)",
     )
@@ -966,21 +972,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     storage_group = tap_parser.add_argument_group("storage options")
     storage_group.add_argument(
         "--tap-output-dir",
-        default=_tap_env_default("--tap-output-dir"),
+        default=None,
         dest="output_dir",
         help="Legacy trace directory to import once (default: ./.traces, or TAP_OUTPUT_DIR)",
     )
     storage_group.add_argument(
         "--tap-max-traces",
         type=int,
-        default=_tap_env_default("--tap-max-traces"),
+        default=None,
         dest="max_traces",
         help="Max trace sessions to keep (default: 50, 0 = unlimited, or TAP_MAX_TRACES)",
     )
     storage_group.add_argument(
         "--tap-store-stream-events",
         action="store_true",
-        default=_tap_env_default("--tap-store-stream-events"),
+        default=None,
         dest="store_stream_events",
         help="Persist raw SSE/WebSocket stream events in trace storage and viewer/export output (default: off, or TAP_STORE_STREAM_EVENTS=1)",
     )
@@ -1007,6 +1013,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=argparse.SUPPRESS,
     )
     args, claude_args = tap_parser.parse_known_args(argv)
+    env_choices = {
+        action.dest: action.choices
+        for action in tap_parser._actions
+        if action.dest in _TAP_ENV_DEFAULTS and action.choices is not None
+    }
+    for dest in _TAP_ENV_DEFAULTS:
+        if getattr(args, dest) is None:
+            setattr(args, dest, _tap_env_default(dest, choices=env_choices.get(dest)))
     # Strip leading "--" separator if present (argparse leaves it in remainder)
     if claude_args and claude_args[0] == "--":
         claude_args = claude_args[1:]
