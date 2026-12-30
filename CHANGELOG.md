@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `TAP_*` environment variables now supply defaults for the matching `--tap-*` flags. An explicit flag still wins, then the environment variable, then the built-in default. Boolean flags accept `1`/`0`, `true`/`false`, `yes`/`no`, and `on`/`off` (#361).
+
 ## [0.1.147] - 2026-11-24
 
 ### Fixed

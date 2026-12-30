@@ -3639,6 +3639,73 @@ def test_cert_generation():
     print("  test_cert_generation PASSED")
 
 
+def test_parse_args_tap_env_defaults(monkeypatch):
+    """TAP_* fills a flag that was not passed. An explicit flag still wins."""
+    from claude_tap import parse_args
+
+    monkeypatch.setenv("TAP_PORT", "8080")
+    monkeypatch.setenv("TAP_OUTPUT_DIR", "/tmp/from-env")
+    monkeypatch.setenv("TAP_MAX_TRACES", "7")
+    monkeypatch.setenv("TAP_NO_LIVE", "1")
+    monkeypatch.setenv("TAP_NO_OPEN", "true")
+    monkeypatch.setenv("TAP_STORE_STREAM_EVENTS", "yes")
+    monkeypatch.setenv("TAP_CLIENT", "codex")
+    monkeypatch.setenv("TAP_PROXY_MODE", "forward")
+    monkeypatch.setenv("TAP_LIVE_PORT", "3000")
+
+    args = parse_args([])
+    assert args.port == 8080
+    assert args.output_dir == "/tmp/from-env"
+    assert args.max_traces == 7
+    assert args.live_viewer is False
+    assert args.open_viewer is False
+    assert args.store_stream_events is True
+    assert args.client == "codex"
+    assert args.proxy_mode == "forward"
+    assert args.live_port == 3000
+
+    overridden = parse_args(["--tap-port", "9090", "--tap-live", "--tap-client", "claude"])
+    assert overridden.port == 9090
+    assert overridden.live_viewer is True
+    assert overridden.client == "claude"
+    assert overridden.output_dir == "/tmp/from-env"
+
+    monkeypatch.setenv("TAP_NO_LIVE", "maybe")
+    try:
+        parse_args([])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("invalid TAP_NO_LIVE should be rejected")
+
+    # Explicit flags bypass malformed environment defaults.
+    monkeypatch.setenv("TAP_PORT", "not-an-int")
+    assert parse_args(["--tap-port", "8081", "--tap-live"]).port == 8081
+    assert parse_args(["--tap-port", "8081", "--tap-no-live"]).live_viewer is False
+    monkeypatch.delenv("TAP_PORT")
+    monkeypatch.delenv("TAP_NO_LIVE")
+
+    # String environment defaults are validated against action choices.
+    monkeypatch.setenv("TAP_CLIENT", "bad-client")
+    try:
+        parse_args([])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("invalid TAP_CLIENT should be rejected")
+    assert parse_args(["--tap-client", "claude"]).client == "claude"
+    monkeypatch.delenv("TAP_CLIENT")
+
+    monkeypatch.setenv("TAP_PROXY_MODE", "bad-mode")
+    try:
+        parse_args([])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("invalid TAP_PROXY_MODE should be rejected")
+    assert parse_args(["--tap-proxy-mode", "reverse"]).proxy_mode == "reverse"
+
+
 def test_parse_args_proxy_mode():
     """Test --tap-proxy-mode flag parsing."""
     from claude_tap import parse_args
