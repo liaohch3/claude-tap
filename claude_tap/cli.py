@@ -685,6 +685,43 @@ def _prompt_trace_path(prompt_path: Path) -> Path:
     return prompt_path.with_name(f"{prompt_path.stem}.trace.jsonl")
 
 
+_TAP_ENV_DEFAULTS: dict[str, tuple[str, object, str]] = {
+    "--tap-port": ("TAP_PORT", 0, "int"),
+    "--tap-live-port": ("TAP_LIVE_PORT", 0, "int"),
+    "--tap-output-dir": ("TAP_OUTPUT_DIR", "./.traces", "str"),
+    "--tap-max-traces": ("TAP_MAX_TRACES", 50, "int"),
+    "--tap-client": ("TAP_CLIENT", "claude", "str"),
+    "--tap-proxy-mode": ("TAP_PROXY_MODE", None, "str"),
+    "--tap-no-live": ("TAP_NO_LIVE", True, "bool-invert"),
+    "--tap-no-open": ("TAP_NO_OPEN", True, "bool-invert"),
+    "--tap-store-stream-events": ("TAP_STORE_STREAM_EVENTS", False, "bool"),
+}
+
+
+def _parse_tap_bool(value: str) -> bool:
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(normalized)
+
+
+def _tap_env_default(flag: str) -> object:
+    """Return the built-in default unless TAP_* is set. An explicit flag still wins."""
+    env_name, fallback, kind = _TAP_ENV_DEFAULTS[flag]
+    raw = os.environ.get(env_name)
+    if raw is None or raw.strip() == "":
+        return fallback
+    if kind == "int":
+        return int(raw)
+    if kind == "bool":
+        return _parse_tap_bool(raw)
+    if kind == "bool-invert":
+        return not _parse_tap_bool(raw)
+    return raw
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse argv, extracting ``--tap-*`` flags for ourselves and forwarding
     everything else to the selected client.
@@ -827,7 +864,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     # -- Proxy options --
     proxy_group = tap_parser.add_argument_group("proxy options")
-    proxy_group.add_argument("--tap-port", type=int, default=0, dest="port", help="Proxy port (default: auto)")
+    proxy_group.add_argument(
+        "--tap-port",
+        type=int,
+        default=_tap_env_default("--tap-port"),
+        dest="port",
+        help="Proxy port (default: auto, or TAP_PORT)",
+    )
     proxy_group.add_argument(
         "--tap-host",
         default=None,
@@ -837,9 +880,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     proxy_group.add_argument(
         "--tap-client",
         choices=sorted(CLIENT_CONFIGS.keys()),
-        default="claude",
+        default=_tap_env_default("--tap-client"),
         dest="client",
-        help="Client to launch (default: claude)",
+        help="Client to launch (default: claude, or TAP_CLIENT)",
     )
     proxy_group.add_argument(
         "--tap-target",
@@ -850,7 +893,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     proxy_group.add_argument(
         "--tap-proxy-mode",
         choices=["reverse", "forward"],
-        default=None,
+        default=_tap_env_default("--tap-proxy-mode"),
         dest="proxy_mode",
         help=(
             "'reverse' sets provider base URL, 'forward' sets HTTPS_PROXY with CONNECT/TLS termination. "
@@ -895,15 +938,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--tap-no-open",
         action="store_false",
         dest="open_viewer",
-        default=True,
-        help="Don't auto-open live or generated HTML viewers in a browser",
+        default=_tap_env_default("--tap-no-open"),
+        help="Don't auto-open live or generated HTML viewers in a browser (or TAP_NO_OPEN=1)",
     )
     viewer_group.add_argument(
         "--tap-live",
         action="store_true",
         dest="live_viewer",
-        default=True,
-        help="Use the shared local dashboard while the client runs (default: on)",
+        default=_tap_env_default("--tap-no-live"),
+        help="Use the shared local dashboard while the client runs (default: on, or TAP_NO_LIVE=0)",
     )
     viewer_group.add_argument(
         "--tap-no-live",
@@ -914,31 +957,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     viewer_group.add_argument(
         "--tap-live-port",
         type=int,
-        default=0,
+        default=_tap_env_default("--tap-live-port"),
         dest="live_port",
-        help=f"Port for the shared dashboard (default: {DEFAULT_DASHBOARD_PORT})",
+        help=f"Port for the shared dashboard (default: {DEFAULT_DASHBOARD_PORT}, or TAP_LIVE_PORT)",
     )
 
     # -- Storage options --
     storage_group = tap_parser.add_argument_group("storage options")
     storage_group.add_argument(
         "--tap-output-dir",
-        default="./.traces",
+        default=_tap_env_default("--tap-output-dir"),
         dest="output_dir",
-        help="Legacy trace directory to import once (default: ./.traces)",
+        help="Legacy trace directory to import once (default: ./.traces, or TAP_OUTPUT_DIR)",
     )
     storage_group.add_argument(
         "--tap-max-traces",
         type=int,
-        default=50,
+        default=_tap_env_default("--tap-max-traces"),
         dest="max_traces",
-        help="Max trace sessions to keep (default: 50, 0 = unlimited)",
+        help="Max trace sessions to keep (default: 50, 0 = unlimited, or TAP_MAX_TRACES)",
     )
     storage_group.add_argument(
         "--tap-store-stream-events",
         action="store_true",
+        default=_tap_env_default("--tap-store-stream-events"),
         dest="store_stream_events",
-        help="Persist raw SSE/WebSocket stream events in trace storage and viewer/export output (default: off)",
+        help="Persist raw SSE/WebSocket stream events in trace storage and viewer/export output (default: off, or TAP_STORE_STREAM_EVENTS=1)",
     )
     storage_group.add_argument(
         "--tap-export-prompt",

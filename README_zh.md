@@ -636,6 +636,8 @@ macOS 上，`claude-tap build-macos-app` 会生成本地 `Claude Tap.app`。该 
 --tap-trust-ca           macOS 上显式把本地 CA 信任到当前用户 login keychain（agy 会自动执行）
 ```
 
+每个参数都有对应的 `TAP_*` 环境变量（`--tap-port` 对应 `TAP_PORT`，`--tap-no-live` 对应 `TAP_NO_LIVE`）。显式传入的参数优先，其次是环境变量，最后是内置默认值。布尔值接受 `1`/`0`、`true`/`false`、`yes`/`no` 和 `on`/`off`。
+
 </details>
 
 ## 查看器功能
