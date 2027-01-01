@@ -72,7 +72,7 @@ from claude_tap.shared_dashboard import (
     stop_dashboard_service,
     stop_incompatible_dashboard_if_running,
 )
-from claude_tap.trace import TraceWriter, create_trace_writer
+from claude_tap.trace import AgentSessionWriterPool, TraceWriter, create_trace_writer
 from claude_tap.trace_log_handler import SQLiteLogHandler
 from claude_tap.trace_store import TraceStore, get_trace_store, resolve_db_path
 
@@ -352,6 +352,7 @@ async def _async_main(args: argparse.Namespace) -> int:
     # Do not create an umbrella session that would merge unrelated chats.
     writer: TraceWriter | _LazyTraceWriter | None
     session_id: str | None
+    writer_pool: AgentSessionWriterPool | None = None
     if transcript_only:
         writer = None
         session_id = None
@@ -363,6 +364,13 @@ async def _async_main(args: argparse.Namespace) -> int:
             metadata=trace_metadata,
         )
         session_id = writer.session_id
+        writer_pool = AgentSessionWriterPool(
+            writer,
+            store=store,
+            client=args.client,
+            proxy_mode=effective_proxy_mode,
+            metadata=trace_metadata,
+        )
 
     # Capture the Cursor watch window before dashboard startup so transcripts
     # written while ensure_shared_dashboard() boots are still imported.
@@ -479,6 +487,7 @@ async def _async_main(args: argparse.Namespace) -> int:
                     ca=ca,
                     writer=writer,
                     session=session,
+                    writer_pool=writer_pool,
                     local_reverse_target=args.target,
                     local_reverse_allowed_path_prefixes=CLIENT_CONFIGS[
                         args.client
@@ -502,6 +511,7 @@ async def _async_main(args: argparse.Namespace) -> int:
                 app["trace_ctx"] = {
                     "target_url": args.target,
                     "writer": writer,
+                    "writer_pool": writer_pool,
                     "session": session,
                     "turn_counter": 0,
                     "extra_allowed_path_prefixes": allowed_path_prefixes,
@@ -587,15 +597,20 @@ async def _async_main(args: argparse.Namespace) -> int:
             except Exception:
                 pass
 
-        if writer is not None:
+        if writer_pool is not None:
+            writer_pool.close()
+        elif writer is not None:
             writer.close()
 
         prompt_export_rc: int | None = None
         if args.export_prompt and session_id is not None:
-            prompt_export_rc = _export_prompt_from_session(store, session_id, args.export_prompt)
+            export_session_id = _select_prompt_export_session(store, session_id, writer_pool)
+            prompt_export_rc = _export_prompt_from_session(store, export_session_id, args.export_prompt)
 
         protected_ids = set(cursor_session_ids)
-        if session_id is not None:
+        if writer_pool is not None:
+            protected_ids.update(writer_pool.session_ids)
+        elif session_id is not None:
             protected_ids.add(session_id)
         if args.max_traces > 0:
             try:
@@ -612,6 +627,8 @@ async def _async_main(args: argparse.Namespace) -> int:
         # Print summary with cost estimation
         if cursor_watcher is not None:
             stats = cursor_watcher.get_summary()
+        elif writer_pool is not None:
+            stats = writer_pool.get_summary()
         elif writer is not None:
             stats = writer.get_summary()
         else:
@@ -654,6 +671,31 @@ async def _async_main(args: argparse.Namespace) -> int:
                 exit_code = 1
 
     return exit_code
+
+
+def _select_prompt_export_session(store, session_id: str, writer_pool: AgentSessionWriterPool | None) -> str:
+    """Pick the session that holds the captured prompt for ``--tap-export-prompt``.
+
+    Requests carrying ``X-Agent-Session-Id`` are written to pooled child sessions,
+    so the process-level session can be empty. Prefer a session whose records
+    yield a prompt snapshot, breaking ties by record count.
+    """
+    if writer_pool is None:
+        return session_id
+    from claude_tap.prompt_snapshot import snapshot_from_records
+
+    best_id = session_id
+    best_count = -1
+    for candidate in writer_pool.session_ids:
+        records = store.load_records(candidate)
+        try:
+            snapshot_from_records(records)
+        except ValueError:
+            continue
+        if len(records) > best_count:
+            best_id = candidate
+            best_count = len(records)
+    return best_id
 
 
 def _export_prompt_from_session(store, session_id: str, output: str) -> int:

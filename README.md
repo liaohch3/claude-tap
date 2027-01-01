@@ -618,6 +618,8 @@ If `urlsplit()` raises `ValueError` while rendering a Dashboard session, the aff
 
 In proxy-only mode, start your client in another terminal and point its base URL or proxy settings at the local proxy. Use the [client support matrix](docs/support-matrix.md) for exact wiring.
 
+Long-lived hosts that share one reverse or forward proxy across multiple conversations can send an opaque `X-Agent-Session-Id` header to get one trace session per id; requests without the header keep the single process-level session. `X-Agent-Session-Id` and the optional `X-Agent-Turn-Id` are stripped before forwarding upstream, and their values are copied into the record `capture` metadata (`agent_session_id`, `agent_turn_id`).
+
 When used as VSCode Claude Code's `claudeProcessWrapper`, claude-tap honors the Claude binary path passed by the extension.
 
 On macOS, `claude-tap build-macos-app` creates a local `Claude Tap.app` bundle. The app runs as a menu bar item with a compact status board, Start Monitor / Stop Monitor controls, and a shortcut to the full dashboard. Start Monitor asks for confirmation, launches local reverse proxies for Claude Code and Codex CLI, then writes temporary base-URL settings into `~/.claude/settings.json` and `~/.codex/config.toml` so newly opened sessions are captured. Codex custom providers are routed through the selected provider's `base_url`; Claude Bedrock custom gateways are routed when they do not point at native AWS Bedrock endpoints. Native AWS Bedrock endpoints are left unchanged because reverse-mode URL rewriting would break SigV4 signing. Stop Monitor restores the config files byte-for-byte. If the app is force-killed, run `claude-tap monitor-restore` to restore configs and clean up monitor processes recorded by the app.

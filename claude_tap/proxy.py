@@ -12,6 +12,7 @@ import struct
 import time
 import uuid
 import zlib
+from collections.abc import Mapping
 from datetime import datetime, timezone
 
 import aiohttp
@@ -20,7 +21,7 @@ from yarl import URL
 
 from claude_tap.bedrock import attach_bedrock_errors, bedrock_model_from_path, is_bedrock_eventstream_path
 from claude_tap.sse import SSEReassembler
-from claude_tap.trace import TraceWriter
+from claude_tap.trace import AGENT_SESSION_HEADER, AGENT_TURN_HEADER, TraceWriter
 from claude_tap.trace_encoding import parse_request_body_for_trace as _parse_request_body_for_trace
 from claude_tap.upstream import build_upstream_url, format_upstream_error
 from claude_tap.usage import normalize_usage
@@ -217,6 +218,55 @@ def _drop_header(headers: dict[str, str], header_name: str) -> None:
     for key in list(headers):
         if key.lower() == target:
             del headers[key]
+
+
+def _header_value(headers: Mapping[str, str], header_name: str) -> str | None:
+    value = headers.get(header_name)
+    if value is not None:
+        return value
+    target = header_name.lower()
+    for key, item in headers.items():
+        if key.lower() == target:
+            return item
+    return None
+
+
+def _agent_session_id(headers: Mapping[str, str]) -> str:
+    value = _header_value(headers, AGENT_SESSION_HEADER)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _agent_turn_id(headers: Mapping[str, str]) -> str:
+    value = _header_value(headers, AGENT_TURN_HEADER)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _resolve_request_writer(ctx: dict, headers: Mapping[str, str]) -> TraceWriter:
+    pool = ctx.get("writer_pool")
+    if pool is None:
+        return ctx["writer"]
+    return pool.writer_for(_agent_session_id(headers))
+
+
+def _turn_for_request(ctx: dict, headers: Mapping[str, str], writer: TraceWriter) -> int:
+    if _agent_session_id(headers):
+        pool = ctx.get("writer_pool")
+        if pool is not None:
+            return pool.next_turn(writer)
+        return writer.count + 1
+    ctx["turn_counter"] = ctx.get("turn_counter", 0) + 1
+    return ctx["turn_counter"]
+
+
+def _capture_metadata(req_headers: Mapping[str, str]) -> dict[str, str]:
+    capture: dict[str, str] = {}
+    agent_session_id = _agent_session_id(req_headers)
+    if agent_session_id:
+        capture["agent_session_id"] = agent_session_id
+    agent_turn_id = _agent_turn_id(req_headers)
+    if agent_turn_id:
+        capture["agent_turn_id"] = agent_turn_id
+    return capture
 
 
 def _drop_query_param(raw_path: str, param_name: str) -> str:
@@ -563,7 +613,7 @@ async def proxy_handler(request: web.Request) -> web.StreamResponse:
         return await _handle_websocket(request)
 
     target: str = ctx["target_url"]
-    writer: TraceWriter = ctx["writer"]
+    writer: TraceWriter = _resolve_request_writer(ctx, request.headers)
     session: aiohttp.ClientSession = ctx["session"]
 
     # Strip path prefix (e.g. /v1) for codex client so that
@@ -579,6 +629,8 @@ async def proxy_handler(request: web.Request) -> web.StreamResponse:
 
     fwd_headers = filter_headers(request.headers)
     fwd_headers.pop("Host", None)
+    _drop_header(fwd_headers, AGENT_SESSION_HEADER)
+    _drop_header(fwd_headers, AGENT_TURN_HEADER)
     # Strip Content-Encoding since aiohttp already decompressed the body;
     # also remove stale Content-Length (aiohttp client will recompute it).
     req_content_encoding = request.headers.get("Content-Encoding", "").lower()
@@ -613,8 +665,7 @@ async def proxy_handler(request: web.Request) -> web.StreamResponse:
     is_streaming = is_capture_only_streaming_request(request.raw_path, trace_req_body)
 
     if should_trace:
-        ctx["turn_counter"] = ctx.get("turn_counter", 0) + 1
-        turn = ctx["turn_counter"]
+        turn = _turn_for_request(ctx, request.headers, writer)
         log_prefix = f"[Turn {turn}]"
     else:
         turn = 0
@@ -876,4 +927,7 @@ def _build_record(
         record["response"]["sse_events"] = sse_events
     if upstream_base_url:
         record["upstream_base_url"] = upstream_base_url
+    capture = _capture_metadata(req_headers)
+    if capture:
+        record["capture"] = capture
     return record
