@@ -15,8 +15,17 @@ from aiohttp import web
 from aiohttp.helpers import get_env_proxy_for_url
 from yarl import URL
 
-from claude_tap.proxy import capture_only_response, filter_headers, is_capture_only_request
-from claude_tap.trace import TraceWriter
+from claude_tap.proxy import (
+    _agent_session_id,
+    _agent_turn_id,
+    _drop_header,
+    _resolve_request_writer,
+    _turn_for_request,
+    capture_only_response,
+    filter_headers,
+    is_capture_only_request,
+)
+from claude_tap.trace import AGENT_SESSION_HEADER, AGENT_TURN_HEADER, TraceWriter
 from claude_tap.upstream import build_upstream_url, format_upstream_error
 
 log = logging.getLogger("claude-tap")
@@ -64,7 +73,7 @@ async def _handle_websocket(request: web.Request) -> web.StreamResponse:
     """Proxy a WebSocket connection to the upstream, recording all messages."""
     ctx: dict = request.app["trace_ctx"]
     target: str = ctx["target_url"]
-    writer: TraceWriter = ctx["writer"]
+    writer: TraceWriter = _resolve_request_writer(ctx, request.headers)
     session: aiohttp.ClientSession = ctx["session"]
     store_stream_events = bool(ctx.get("store_stream_events", False))
 
@@ -85,6 +94,8 @@ async def _handle_websocket(request: web.Request) -> web.StreamResponse:
     # Forward auth headers, strip hop-by-hop and WS handshake headers
     fwd_headers = filter_headers(request.headers)
     fwd_headers.pop("Host", None)
+    _drop_header(fwd_headers, AGENT_SESSION_HEADER)
+    _drop_header(fwd_headers, AGENT_TURN_HEADER)
     for h in list(fwd_headers.keys()):
         if h.lower() in _WS_HANDSHAKE_HEADERS:
             del fwd_headers[h]
@@ -97,8 +108,7 @@ async def _handle_websocket(request: web.Request) -> web.StreamResponse:
 
     req_id = f"req_{uuid.uuid4().hex[:12]}"
     t0 = time.monotonic()
-    ctx["turn_counter"] = ctx.get("turn_counter", 0) + 1
-    turn = ctx["turn_counter"]
+    turn = _turn_for_request(ctx, request.headers, writer)
     log_prefix = f"[Turn {turn}]"
 
     if ctx.get("capture_only"):
@@ -430,6 +440,15 @@ def _build_ws_record(
         record["response"]["error"] = error
     if upstream_base_url:
         record["upstream_base_url"] = upstream_base_url
+    capture: dict[str, str] = {}
+    agent_session_id = _agent_session_id(req_headers)
+    if agent_session_id:
+        capture["agent_session_id"] = agent_session_id
+    agent_turn_id = _agent_turn_id(req_headers)
+    if agent_turn_id:
+        capture["agent_turn_id"] = agent_turn_id
+    if capture:
+        record["capture"] = capture
     return record
 
 

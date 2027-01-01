@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add opt-in `X-Agent-Session-Id` trace multiplexing for long-lived reverse and forward proxy hosts so each client session id gets its own trace session; agent headers are stripped upstream and copied into record `capture` metadata (#419).
+
 ## [0.1.147] - 2026-11-24
 
 ### Fixed

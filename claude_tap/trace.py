@@ -16,6 +16,11 @@ from claude_tap.usage import normalize_usage
 if TYPE_CHECKING:
     from claude_tap.live import LiveViewerServer
 
+# Opt-in client session headers used by long-lived agent hosts that share one
+# claude-tap proxy (issue #419). Stripped before forwarding upstream.
+AGENT_SESSION_HEADER = "X-Agent-Session-Id"
+AGENT_TURN_HEADER = "X-Agent-Turn-Id"
+
 
 class TraceWriter:
     """Writes trace records to the local SQLite store and accumulates statistics."""
@@ -160,6 +165,91 @@ def create_trace_writer(
         writer.record_startup_storage_error(exc)
         return writer
     return TraceWriter(session_id, live_server=None, metadata=metadata, store=store)
+
+
+class AgentSessionWriterPool:
+    """Route records to per-session writers keyed by ``X-Agent-Session-Id``.
+
+    Requests without the header keep using the process-level default writer.
+    The first request for a new id creates a dedicated store session and
+    ``TraceWriter``; later requests with the same id continue that session.
+    """
+
+    def __init__(
+        self,
+        default_writer: TraceWriter,
+        *,
+        store: TraceStore,
+        client: str,
+        proxy_mode: str,
+        metadata: dict[str, str],
+    ) -> None:
+        self._default_writer = default_writer
+        self._store = store
+        self._client = client
+        self._proxy_mode = proxy_mode
+        self._metadata = dict(metadata)
+        self._writers: dict[str, TraceWriter] = {}
+
+    @property
+    def default_writer(self) -> TraceWriter:
+        return self._default_writer
+
+    def writer_for(self, agent_session_id: str | None) -> TraceWriter:
+        key = (agent_session_id or "").strip()
+        if not key:
+            return self._default_writer
+        writer = self._writers.get(key)
+        if writer is None:
+            metadata = {**self._metadata, "agent_session_id": key}
+            writer = create_trace_writer(
+                store=self._store,
+                client=self._client,
+                proxy_mode=self._proxy_mode,
+                metadata=metadata,
+            )
+            self._writers[key] = writer
+        return writer
+
+    def writers(self) -> list[TraceWriter]:
+        return [self._default_writer, *self._writers.values()]
+
+    @property
+    def session_ids(self) -> list[str]:
+        return [writer.session_id for writer in self.writers()]
+
+    def get_summary(self) -> dict:
+        summary = {
+            "api_calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_create_tokens": 0,
+            "models_used": {},
+            "has_error": False,
+            "trace_storage_errors": 0,
+            "dropped_trace_records": 0,
+        }
+        for writer in self.writers():
+            stats = writer.get_summary()
+            for key in (
+                "api_calls",
+                "input_tokens",
+                "output_tokens",
+                "cache_read_tokens",
+                "cache_create_tokens",
+                "trace_storage_errors",
+                "dropped_trace_records",
+            ):
+                summary[key] += int(stats.get(key) or 0)
+            summary["has_error"] = summary["has_error"] or bool(stats.get("has_error"))
+            for model, count in (stats.get("models_used") or {}).items():
+                summary["models_used"][model] = summary["models_used"].get(model, 0) + count
+        return summary
+
+    def close(self) -> None:
+        for writer in self.writers():
+            writer.close()
 
 
 def _is_auxiliary_status_probe(record: dict) -> bool:

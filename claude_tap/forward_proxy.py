@@ -45,6 +45,7 @@ from claude_tap.certs import CertificateAuthority
 from claude_tap.proxy import (
     HOP_BY_HOP,
     _build_record,
+    _drop_header,
     _parse_request_body_for_trace,
     capture_only_content_type,
     capture_only_response,
@@ -54,7 +55,7 @@ from claude_tap.proxy import (
     is_capture_only_streaming_request,
 )
 from claude_tap.sse import SSEReassembler
-from claude_tap.trace import TraceWriter
+from claude_tap.trace import AGENT_SESSION_HEADER, AGENT_TURN_HEADER, AgentSessionWriterPool, TraceWriter
 from claude_tap.upstream import build_upstream_url, format_upstream_error
 from claude_tap.usage import normalize_usage
 from claude_tap.viewer import _decode_bedrock_eventstream_events
@@ -281,11 +282,13 @@ class ForwardProxyServer:
         trace_path_suffixes: tuple[str, ...] = (),
         store_stream_events: bool = False,
         capture_only: bool = False,
+        writer_pool: AgentSessionWriterPool | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self._ca = ca
         self._writer = writer
+        self._writer_pool = writer_pool
         self._session = session
         self._local_reverse_target = local_reverse_target
         self._local_reverse_allowed_path_prefixes = local_reverse_allowed_path_prefixes
@@ -314,6 +317,16 @@ class ForwardProxyServer:
     def _next_trace_turn(self) -> int:
         self._turn_counter += 1
         return self._turn_counter
+
+    def _writer_for_headers(self, headers: Mapping[str, str]) -> TraceWriter:
+        if self._writer_pool is None:
+            return self._writer
+        return self._writer_pool.writer_for(_header_value(headers, AGENT_SESSION_HEADER).strip())
+
+    def _turn_for_headers(self, headers: Mapping[str, str], writer: TraceWriter) -> int:
+        if _header_value(headers, AGENT_SESSION_HEADER).strip():
+            return writer.count + 1
+        return self._next_trace_turn()
 
     async def start(self) -> int:
         """Start the forward proxy server. Returns the actual port."""
@@ -560,7 +573,8 @@ class ForwardProxyServer:
     ) -> None:
         """Forward request to upstream, record trace, send response back."""
         should_trace = self._should_trace_request(method, path)
-        turn = self._next_trace_turn() if should_trace else None
+        writer = self._writer_for_headers(headers)
+        turn = self._turn_for_headers(headers, writer) if should_trace else None
         req_id = f"req_{uuid.uuid4().hex[:12]}"
         t0 = time.monotonic()
         log_prefix = f"[Turn {turn}]" if turn is not None else "[relay]"
@@ -594,7 +608,7 @@ class ForwardProxyServer:
                 resp_body,
                 upstream_base_url=upstream_base_url,
             )
-            await self._writer.write(record)
+            await writer.write(record)
             body_bytes = (
                 capture_only_stream_bytes(path, req_body)
                 if is_streaming
@@ -612,6 +626,8 @@ class ForwardProxyServer:
         fwd_headers = filter_headers(headers)
         fwd_headers.pop("Host", None)
         fwd_headers.pop("host", None)
+        _drop_header(fwd_headers, AGENT_SESSION_HEADER)
+        _drop_header(fwd_headers, AGENT_TURN_HEADER)
         # Request identity encoding from upstream to avoid client-side zstd decode issues
         # and to simplify SSE/text reconstruction.
         fwd_headers["Accept-Encoding"] = "identity"
@@ -644,7 +660,7 @@ class ForwardProxyServer:
                     {"error": error_text},
                     upstream_base_url=upstream_base_url,
                 )
-                await self._writer.write(record)
+                await writer.write(record)
             response_line = b"HTTP/1.1 502 Bad Gateway\r\n"
             resp_headers = f"Content-Length: {len(error_body)}\r\nContent-Type: text/plain\r\n\r\n"
             client_writer.write(response_line + resp_headers.encode() + error_body)
@@ -671,6 +687,7 @@ class ForwardProxyServer:
                 req_body,
                 log_prefix,
                 upstream_base_url,
+                writer=writer,
             )
         else:
             await self._handle_non_streaming(
@@ -686,6 +703,7 @@ class ForwardProxyServer:
                 log_prefix,
                 upstream_url,
                 upstream_base_url,
+                writer=writer,
             )
 
     async def _handle_streaming(
@@ -701,8 +719,10 @@ class ForwardProxyServer:
         req_body: dict | None,
         log_prefix: str,
         upstream_base_url: str,
+        writer: TraceWriter | None = None,
     ) -> None:
         """Handle a streaming response: forward chunks while recording SSE."""
+        writer = writer or self._writer
         # Send response status line
         status_line = f"HTTP/1.1 {upstream_resp.status} {upstream_resp.reason}\r\n"
         client_writer.write(status_line.encode())
@@ -777,7 +797,7 @@ class ForwardProxyServer:
             sse_events=reassembler.events,
             upstream_base_url=upstream_base_url,
         )
-        await self._writer.write(record)
+        await writer.write(record)
 
     async def _handle_non_streaming(
         self,
@@ -793,8 +813,10 @@ class ForwardProxyServer:
         log_prefix: str,
         upstream_url: str,
         upstream_base_url: str,
+        writer: TraceWriter | None = None,
     ) -> None:
         """Handle a non-streaming response."""
+        writer = writer or self._writer
         if _should_skip_trace_record(upstream_url, path, upstream_resp.headers, req_headers, method):
             total_bytes = await self._relay_unrecorded_response(upstream_resp, client_writer)
             duration_ms = int((time.monotonic() - t0) * 1000)
@@ -836,7 +858,7 @@ class ForwardProxyServer:
             resp_body,
             upstream_base_url=upstream_base_url,
         )
-        await self._writer.write(record)
+        await writer.write(record)
 
         await self._send_buffered_response(upstream_resp, client_writer, resp_bytes)
 
