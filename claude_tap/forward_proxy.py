@@ -45,6 +45,7 @@ from claude_tap.certs import CertificateAuthority
 from claude_tap.proxy import (
     HOP_BY_HOP,
     _build_record,
+    _capture_metadata,
     _drop_header,
     _parse_request_body_for_trace,
     capture_only_content_type,
@@ -325,6 +326,8 @@ class ForwardProxyServer:
 
     def _turn_for_headers(self, headers: Mapping[str, str], writer: TraceWriter) -> int:
         if _header_value(headers, AGENT_SESSION_HEADER).strip():
+            if self._writer_pool is not None:
+                return self._writer_pool.next_turn(writer)
             return writer.count + 1
         return self._next_trace_turn()
 
@@ -927,7 +930,8 @@ class ForwardProxyServer:
     ) -> None:
         """Relay a WebSocket upgrade received inside the CONNECT tunnel."""
         should_trace = self._should_trace_request("WEBSOCKET", path)
-        turn = self._next_trace_turn() if should_trace else None
+        trace_writer = self._writer_for_headers(headers)
+        turn = self._turn_for_headers(headers, trace_writer) if should_trace else None
         req_id = f"req_{uuid.uuid4().hex[:12]}"
         t0 = time.monotonic()
         log_prefix = f"[Turn {turn}]" if turn is not None else "[relay]"
@@ -937,6 +941,8 @@ class ForwardProxyServer:
         fwd_headers = filter_headers(headers)
         fwd_headers.pop("Host", None)
         fwd_headers.pop("host", None)
+        _drop_header(fwd_headers, AGENT_SESSION_HEADER)
+        _drop_header(fwd_headers, AGENT_TURN_HEADER)
         for h in list(fwd_headers.keys()):
             if h.lower() in HOP_BY_HOP or h.lower().startswith("sec-websocket-"):
                 del fwd_headers[h]
@@ -964,6 +970,7 @@ class ForwardProxyServer:
                 writer,
                 upstream_base_url,
                 log_prefix,
+                trace_writer=trace_writer,
             )
             return
 
@@ -996,22 +1003,19 @@ class ForwardProxyServer:
             await writer.drain()
             if should_trace:
                 assert turn is not None
-                record = {
-                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "request_id": req_id,
-                    "turn": turn,
-                    "duration_ms": duration_ms,
-                    "transport": "websocket",
-                    "request": {
-                        "method": "WEBSOCKET",
-                        "path": path,
-                        "headers": filter_headers(headers, redact_keys=True),
-                        "body": None,
-                    },
-                    "response": {"status": 502, "headers": {}, "body": None, "error": str(exc)},
-                    "upstream_base_url": upstream_base_url,
-                }
-                await self._writer.write(record)
+                record = _build_ws_record(
+                    req_id=req_id,
+                    turn=turn,
+                    duration_ms=duration_ms,
+                    path_qs=path,
+                    req_headers=headers,
+                    client_messages=[],
+                    server_messages=[],
+                    upstream_base_url=upstream_base_url,
+                    error=str(exc),
+                    store_stream_events=self._store_stream_events,
+                )
+                await trace_writer.write(record)
             return
 
         sec_key = headers.get("Sec-WebSocket-Key") or headers.get("sec-websocket-key")
@@ -1076,7 +1080,7 @@ class ForwardProxyServer:
                 upstream_base_url=upstream_base_url,
                 store_stream_events=self._store_stream_events,
             )
-            await self._writer.write(record)
+            await trace_writer.write(record)
 
         async def _write_buffered_record() -> None:
             await _write_buffered_snapshot(_pop_buffered_snapshot())
@@ -1234,7 +1238,9 @@ class ForwardProxyServer:
         writer: asyncio.StreamWriter,
         upstream_base_url: str,
         log_prefix: str,
+        trace_writer: TraceWriter | None = None,
     ) -> None:
+        trace_writer = trace_writer or self._writer
         sec_key = headers.get("Sec-WebSocket-Key") or headers.get("sec-websocket-key")
         if not sec_key:
             writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
@@ -1336,7 +1342,10 @@ class ForwardProxyServer:
             "response": response_record,
             "upstream_base_url": upstream_base_url,
         }
-        await self._writer.write(record)
+        capture = _capture_metadata(headers)
+        if capture:
+            record["capture"] = capture
+        await trace_writer.write(record)
         log.info(f"{log_prefix} <- WS capture-only ({duration_ms}ms, upstream skipped)")
 
     async def _handle_plain_proxy(

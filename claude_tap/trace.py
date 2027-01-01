@@ -190,10 +190,23 @@ class AgentSessionWriterPool:
         self._proxy_mode = proxy_mode
         self._metadata = dict(metadata)
         self._writers: dict[str, TraceWriter] = {}
+        self._turn_counters: dict[str, int] = {}
 
     @property
     def default_writer(self) -> TraceWriter:
         return self._default_writer
+
+    def next_turn(self, writer: TraceWriter) -> int:
+        """Reserve the next trace turn for ``writer`` before its response is written.
+
+        Overlapping requests for the same agent session are both in flight before
+        either response is recorded, so ``writer.count`` alone would hand them the
+        same turn. This counter advances when the request arrives.
+        """
+        key = writer.session_id
+        turn = max(self._turn_counters.get(key, 0), writer.count) + 1
+        self._turn_counters[key] = turn
+        return turn
 
     def writer_for(self, agent_session_id: str | None) -> TraceWriter:
         key = (agent_session_id or "").strip()

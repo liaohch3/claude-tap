@@ -604,7 +604,8 @@ async def _async_main(args: argparse.Namespace) -> int:
 
         prompt_export_rc: int | None = None
         if args.export_prompt and session_id is not None:
-            prompt_export_rc = _export_prompt_from_session(store, session_id, args.export_prompt)
+            export_session_id = _select_prompt_export_session(store, session_id, writer_pool)
+            prompt_export_rc = _export_prompt_from_session(store, export_session_id, args.export_prompt)
 
         protected_ids = set(cursor_session_ids)
         if writer_pool is not None:
@@ -670,6 +671,31 @@ async def _async_main(args: argparse.Namespace) -> int:
                 exit_code = 1
 
     return exit_code
+
+
+def _select_prompt_export_session(store, session_id: str, writer_pool: AgentSessionWriterPool | None) -> str:
+    """Pick the session that holds the captured prompt for ``--tap-export-prompt``.
+
+    Requests carrying ``X-Agent-Session-Id`` are written to pooled child sessions,
+    so the process-level session can be empty. Prefer a session whose records
+    yield a prompt snapshot, breaking ties by record count.
+    """
+    if writer_pool is None:
+        return session_id
+    from claude_tap.prompt_snapshot import snapshot_from_records
+
+    best_id = session_id
+    best_count = -1
+    for candidate in writer_pool.session_ids:
+        records = store.load_records(candidate)
+        try:
+            snapshot_from_records(records)
+        except ValueError:
+            continue
+        if len(records) > best_count:
+            best_id = candidate
+            best_count = len(records)
+    return best_id
 
 
 def _export_prompt_from_session(store, session_id: str, output: str) -> int:

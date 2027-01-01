@@ -250,9 +250,23 @@ def _resolve_request_writer(ctx: dict, headers: Mapping[str, str]) -> TraceWrite
 
 def _turn_for_request(ctx: dict, headers: Mapping[str, str], writer: TraceWriter) -> int:
     if _agent_session_id(headers):
+        pool = ctx.get("writer_pool")
+        if pool is not None:
+            return pool.next_turn(writer)
         return writer.count + 1
     ctx["turn_counter"] = ctx.get("turn_counter", 0) + 1
     return ctx["turn_counter"]
+
+
+def _capture_metadata(req_headers: Mapping[str, str]) -> dict[str, str]:
+    capture: dict[str, str] = {}
+    agent_session_id = _agent_session_id(req_headers)
+    if agent_session_id:
+        capture["agent_session_id"] = agent_session_id
+    agent_turn_id = _agent_turn_id(req_headers)
+    if agent_turn_id:
+        capture["agent_turn_id"] = agent_turn_id
+    return capture
 
 
 def _drop_query_param(raw_path: str, param_name: str) -> str:
@@ -913,13 +927,7 @@ def _build_record(
         record["response"]["sse_events"] = sse_events
     if upstream_base_url:
         record["upstream_base_url"] = upstream_base_url
-    capture: dict[str, str] = {}
-    agent_session_id = _agent_session_id(req_headers)
-    if agent_session_id:
-        capture["agent_session_id"] = agent_session_id
-    agent_turn_id = _agent_turn_id(req_headers)
-    if agent_turn_id:
-        capture["agent_turn_id"] = agent_turn_id
+    capture = _capture_metadata(req_headers)
     if capture:
         record["capture"] = capture
     return record

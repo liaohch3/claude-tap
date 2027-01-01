@@ -16,8 +16,7 @@ from aiohttp.helpers import get_env_proxy_for_url
 from yarl import URL
 
 from claude_tap.proxy import (
-    _agent_session_id,
-    _agent_turn_id,
+    _capture_metadata,
     _drop_header,
     _resolve_request_writer,
     _turn_for_request,
@@ -440,13 +439,7 @@ def _build_ws_record(
         record["response"]["error"] = error
     if upstream_base_url:
         record["upstream_base_url"] = upstream_base_url
-    capture: dict[str, str] = {}
-    agent_session_id = _agent_session_id(req_headers)
-    if agent_session_id:
-        capture["agent_session_id"] = agent_session_id
-    agent_turn_id = _agent_turn_id(req_headers)
-    if agent_turn_id:
-        capture["agent_turn_id"] = agent_turn_id
+    capture = _capture_metadata(req_headers)
     if capture:
         record["capture"] = capture
     return record
